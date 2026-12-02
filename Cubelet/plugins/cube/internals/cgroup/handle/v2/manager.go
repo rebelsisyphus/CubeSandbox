@@ -71,14 +71,23 @@ func (h *handler) Create(ctx context.Context, group string) error {
 func (h *handler) CreateWithCpuSet(ctx context.Context, group string, cpuset string, numaId int) error {
 	cpuResource := &cgroup2.CPU{}
 	if cpuset != "" {
-
 		cpuResource.Cpus = cpuset
 		cpuResource.Mems = fmt.Sprintf("%d", numaId)
 	}
-	return h.createWithResource(ctx, group, &cgroup2.Resources{
+	if err := h.createWithResource(ctx, group, &cgroup2.Resources{
 		CPU:    cpuResource,
 		Memory: &cgroup2.Memory{},
-	})
+	}); err != nil {
+		return err
+	}
+	// The NUMA pool cgroup owns the node's cpuset. Child sandbox cgroups only
+	// inherit it when cpuset is also enabled in this group's subtree_control;
+	// createWithResource deliberately skips the target group itself.
+	subtree := filepath.Join(h.root, group, "cgroup.subtree_control")
+	if err := os.WriteFile(subtree, []byte("+cpuset"), 0644); err != nil {
+		return fmt.Errorf("enable cpuset subtree for %s: %w", group, err)
+	}
+	return nil
 }
 
 func (h *handler) createWithResource(ctx context.Context, group string, res *cgroup2.Resources) error {

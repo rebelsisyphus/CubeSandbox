@@ -77,6 +77,9 @@ func genContainerAnnotationReq(ctx context.Context, c *cubebox.ContainerConfig, 
 		anno[k] = v
 	}
 
+	// Only the cgroup allocated by Cubelet may steer the shim.
+	delete(anno, constants.AnnotationsCgroupPath)
+
 	if ci.IsPod {
 		anno[constants.ContainerType] = constants.ContainerTypeSandBox
 	} else {
