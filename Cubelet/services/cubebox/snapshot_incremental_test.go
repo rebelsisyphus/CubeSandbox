@@ -7,6 +7,7 @@ package cubebox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
@@ -177,21 +179,61 @@ func TestResolveRollbackTargetsReturnsCatalogMemoryKind(t *testing.T) {
 			MemoryVol: "mem",
 			MetaDir:   "/tmp/meta",
 		}
-		rfs, mem, kind, meta, err := resolveRollbackTargets(nil, cow.BackendXFS, req)
+		targets, err := resolveRollbackTargets(nil, cow.BackendXFS, req, -1, nil)
 		require.NoError(t, err)
-		assert.Equal(t, "rfs", rfs)
-		assert.Equal(t, "mem", mem)
-		assert.Empty(t, kind)
-		assert.Equal(t, "/tmp/meta", meta)
+		assert.Equal(t, "rfs", targets.rootfsVol)
+		assert.Equal(t, "mem", targets.restoreMemoryVol)
+		assert.Equal(t, "mem", targets.canonicalMemoryVol)
+		assert.Empty(t, targets.restoreMemoryKind)
+		assert.Equal(t, "/tmp/meta", targets.metaDir)
 	})
 
 	// Partial input is rejected: it almost always indicates a master-side
 	// bug, and silently filling in defaults would mask it.
 	t.Run("partial request is rejected", func(t *testing.T) {
 		req := &cubebox.RollbackSandboxRequest{RootfsVol: "rfs"}
-		_, _, _, _, err := resolveRollbackTargets(nil, cow.BackendXFS, req)
+		_, err := resolveRollbackTargets(nil, cow.BackendXFS, req, -1, nil)
 		require.Error(t, err)
 	})
+}
+
+func TestResolveRollbackTargetsAfterReplicaLookup(t *testing.T) {
+	const snapshotID = "snap-rollback-waiter"
+	entry := &storage.SnapshotCatalogEntry{
+		SnapshotID: snapshotID, RootfsVol: "rootfs", MemoryVol: "canonical",
+		Kind: storage.CatalogKindRuntimeSnapshot, MemoryKind: storage.CowKindVolume,
+		MemorySnapshotType: storage.MemorySnapshotTypeFull,
+	}
+	seedCatalogForTest(t, entry)
+	updated := *entry
+	updated.NumaMemoryReplicas = map[string]storage.SnapshotMemoryReplica{
+		"2": {Volume: "replica", Kind: storage.CowKindSnapshot},
+	}
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantVol  string
+		wantKind string
+	}{
+		{"another request registered it", nil, "replica", storage.CowKindSnapshot},
+		{"catalog write failed", errors.New("catalog write failed"), "canonical", storage.CowKindVolume},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &cubebox.RollbackSandboxRequest{SnapshotID: snapshotID}
+			calls := 0
+			targets, err := resolveRollbackTargets(context.Background(), cow.BackendXFS, req, 2, func(_ context.Context, id string, node int32) (*storage.SnapshotCatalogEntry, bool, error) {
+				calls++
+				require.Equal(t, snapshotID, id)
+				require.Equal(t, int32(2), node)
+				return &updated, false, tc.err
+			})
+			require.NoError(t, err)
+			require.Equal(t, 1, calls)
+			require.Equal(t, "canonical", targets.canonicalMemoryVol)
+			require.Equal(t, tc.wantVol, targets.restoreMemoryVol)
+			require.Equal(t, tc.wantKind, targets.restoreMemoryKind)
+		})
+	}
 }
 
 func indexOf(s []string, target string) int {

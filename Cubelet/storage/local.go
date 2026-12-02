@@ -917,7 +917,7 @@ func (l *local) Create(ctx context.Context, opts *workflow.CreateContext) (retEr
 		return err
 	})
 	eg.Go(func() error {
-		url, imported, err := l.prefetchRestoreMemoryVolURL(groupCtx, opts)
+		url, imported, err := l.prefetchRestoreMemoryVolURL(groupCtx, opts, MemoryReplicaLookupFor(createContextStorageBackend(opts)))
 		if err != nil {
 			return err
 		}
@@ -1006,7 +1006,7 @@ func (l *local) cleanupCreateResult(ctx context.Context, result *StorageInfo, cr
 // from, and reports the name of the disk when this create minted one of
 // its own (cross-node import or same-node S3 pause-resume clone) rather
 // than pointing at the package's shared image.
-func (l *local) prefetchRestoreMemoryVolURL(ctx context.Context, opts *workflow.CreateContext) (string, string, error) {
+func (l *local) prefetchRestoreMemoryVolURL(ctx context.Context, opts *workflow.CreateContext, lookup MemoryReplicaLookup) (string, string, error) {
 	if opts == nil || opts.ReqInfo == nil || opts.IsCreateSnapshot() {
 		return "", "", nil
 	}
@@ -1060,7 +1060,11 @@ func (l *local) prefetchRestoreMemoryVolURL(ctx context.Context, opts *workflow.
 			return "", "", fmt.Errorf("pause resume requires sandbox id to clone memory off the package")
 		}
 	}
-	volumeName, volumeKind, err := l.resolveSnapshotMemoryVolFromCatalog(ctx, backend, annotations)
+	// Older create workflows can run storage before cgroup placement.
+	if opts.CgroupInfo == nil || opts.IsPauseResume() {
+		lookup = nil
+	}
+	volumeName, volumeKind, err := l.resolveSnapshotMemoryVolFromCatalog(ctx, backend, annotations, opts.GetNumaNode(), lookup)
 	if err != nil {
 		return "", "", err
 	}
@@ -1176,7 +1180,7 @@ func (l *local) releaseImportedMemoryVol(ctx context.Context, backend string, in
 //     the snapshot/template legitimately has no memory image (e.g. rootfs-only
 //     template), so memory prefetch is correctly a no-op.
 //   - Logical id present, catalog hit with memory_vol -> normal restore.
-func (l *local) resolveSnapshotMemoryVolFromCatalog(ctx context.Context, backend string, annotations map[string]string) (string, string, error) {
+func (l *local) resolveSnapshotMemoryVolFromCatalog(ctx context.Context, backend string, annotations map[string]string, node int32, lookup MemoryReplicaLookup) (string, string, error) {
 	storageID := strings.TrimSpace(annotations[constants.MasterAnnotationRuntimeSnapshotID])
 	if storageID == "" &&
 		annotations[constants.MasterAnnotationJFSTemplateVariantPolicy] == constants.MasterJFSTemplateVariantPolicyV1 {
@@ -1198,14 +1202,7 @@ func (l *local) resolveSnapshotMemoryVolFromCatalog(ctx context.Context, backend
 	if entry == nil {
 		return "", "", fmt.Errorf("snapshot %s missing from local catalog", storageID)
 	}
-	volumeName := strings.TrimSpace(entry.MemoryVol)
-	if volumeName == "" {
-		return "", "", nil
-	}
-	volumeKind := strings.TrimSpace(entry.MemoryKind)
-	if volumeKind == "" {
-		volumeKind = CowKindVolume
-	}
+	volumeName, volumeKind := lookup.RestoreMemory(ctx, entry, node)
 	return volumeName, volumeKind, nil
 }
 

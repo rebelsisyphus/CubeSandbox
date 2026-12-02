@@ -555,25 +555,32 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	rsp.ShimVersion = versions.Shim
 	rsp.EnvdVersion = envdVersion
 
+	numaMemoryReplicas, replicaErr := storage.CreateMemoryReplicasForFullSnapshot(ctx, backend, templateID, memoryObject)
+	if replicaErr != nil {
+		stepLog.Warnf("failed to create NUMA memory replicas for %s: %v", templateID, replicaErr)
+	}
+
 	// Persist the catalog entry so subsequent create-from-template and
 	// CleanupTemplate calls can resolve physical refs locally. The build
 	// rootfs name is deterministic on cubelet side; we record it so cleanup
 	// works even if the live volume has already been removed by other paths.
 	catalogErr := storage.WriteSnapshotCatalogFor(backend, &storage.SnapshotCatalogEntry{
-		SnapshotID:        templateID,
-		InstanceType:      "cubebox",
-		SpecDir:           specDir,
-		SnapshotPath:      layout.Home,
-		MetaDir:           layout.MetaDir,
-		RootfsVol:         rootfsObject.Name,
-		RootfsKind:        rootfsObject.Kind,
-		MemoryVol:         memoryObject.Name,
-		MemoryKind:        memoryObject.Kind,
-		BuildRootfsVol:    storage.TemplateBuildRootfsName(templateID),
-		BuildRootfsKind:   storage.CowKindVolume,
-		RootfsSizeBytes:   rootfsObject.SizeBytes,
-		ComponentVersions: frozenVersions,
-		Kind:              storage.CatalogKindTemplate,
+		SnapshotID:         templateID,
+		InstanceType:       "cubebox",
+		SpecDir:            specDir,
+		SnapshotPath:       layout.Home,
+		MetaDir:            layout.MetaDir,
+		RootfsVol:          rootfsObject.Name,
+		RootfsKind:         rootfsObject.Kind,
+		MemoryVol:          memoryObject.Name,
+		MemoryKind:         memoryObject.Kind,
+		MemorySnapshotType: storage.MemorySnapshotTypeFull,
+		NumaMemoryReplicas: numaMemoryReplicas,
+		BuildRootfsVol:     storage.TemplateBuildRootfsName(templateID),
+		BuildRootfsKind:    storage.CowKindVolume,
+		RootfsSizeBytes:    rootfsObject.SizeBytes,
+		ComponentVersions:  frozenVersions,
+		Kind:               storage.CatalogKindTemplate,
 	})
 	if catalogErr != nil {
 		if backend == cow.BackendJFS {

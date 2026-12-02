@@ -66,7 +66,7 @@ func TestPrefetchRestoreMemoryVolURLS3FailsClosedWithoutSandboxID(t *testing.T) 
 		constants.MasterAnnotationPauseSnapshotID:   "snap-pause1",
 		constants.MasterAnnotationRuntimeSnapshotID: "snap-pause1",
 		constants.MasterAnnotationStorageBackend:    cow.BackendS3,
-	}))
+	}), nil)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "sandbox id")
 }
@@ -76,7 +76,7 @@ func TestPrefetchRestoreMemoryVolURLXFSPauseResumeDoesNotRequireSandboxID(t *tes
 	_, imported, err := l.prefetchRestoreMemoryVolURL(context.Background(), pauseResumeCreateContext("", map[string]string{
 		constants.MasterAnnotationPauseSnapshotID:   "snap-pause1",
 		constants.MasterAnnotationRuntimeSnapshotID: "snap-pause1",
-	}))
+	}), nil)
 	// Catalog miss is expected; XFS mmap's the original snap file and
 	// must not fail closed waiting to clone.
 	if err != nil {
@@ -89,7 +89,7 @@ func TestPrefetchRestoreMemoryVolURLFromSnapDoesNotClone(t *testing.T) {
 	l := &local{config: &Config{StorageBackend: "cubecow"}}
 	_, imported, err := l.prefetchRestoreMemoryVolURL(context.Background(), pauseResumeCreateContext("sb-1", map[string]string{
 		constants.MasterAnnotationRuntimeSnapshotID: "snap-customer",
-	}))
+	}), nil)
 	// Catalog miss is expected; the point is FromSnap must not fail closed
 	// as a pause resume, and must not record a cloned memory disk.
 	if err != nil {
@@ -111,7 +111,7 @@ func TestPrefetchRestoreMemoryVolURLXFSPauseResumeUsesOriginalSnapshot(t *testin
 	url, imported, err := l.prefetchRestoreMemoryVolURL(context.Background(), pauseResumeCreateContext("sb-1", map[string]string{
 		constants.MasterAnnotationPauseSnapshotID:   "snap-pause1",
 		constants.MasterAnnotationRuntimeSnapshotID: "snap-pause1",
-	}))
+	}), nil)
 	require.NoError(t, err)
 	require.Empty(t, imported)
 	require.Equal(t, "file:///data/cow/tpl-snap-pause1-memory", url)
@@ -136,7 +136,7 @@ func TestPrefetchRestoreMemoryVolURLS3PauseResumeClones(t *testing.T) {
 		constants.MasterAnnotationPauseSnapshotID:   "snap-pause1",
 		constants.MasterAnnotationRuntimeSnapshotID: "snap-pause1",
 		constants.MasterAnnotationStorageBackend:    cow.BackendS3,
-	}))
+	}), nil)
 	require.NoError(t, err)
 	require.Equal(t, SandboxMemoryName("sb-1"), imported)
 	require.Equal(t, "file:///dev/mapper/sb-sb-1-memory", url)

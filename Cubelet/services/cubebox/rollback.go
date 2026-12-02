@@ -170,13 +170,12 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 		stageSpan.SetAttributes(attribute.String(telemetry.AttrBackend, backend))
 	}
 
-	rootfsVol, memoryVol, memoryKind, metaDir, err := resolveRollbackTargets(prepareCtx, backend, req)
+	targets, err := resolveRollbackTargets(prepareCtx, backend, req, effectiveNumaNode(cb), storage.MemoryReplicaLookupFor(backend))
 	if err != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
 		rsp.Ret.RetMsg = err.Error()
 		return rsp, nil
 	}
-
 	// S3 keeps metadata only on its sealed disk; materialize a plain copy for
 	// the shim. XFS is a no-op. Same-node only (catalog miss already failed).
 	rollbackMetaDir, err := storage.MaterializeRollbackSnapshotMetadata(prepareCtx, backend, req.GetSnapshotID(), req.GetSandboxID())
@@ -186,7 +185,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 		return rsp, nil
 	}
 	if rollbackMetaDir != "" {
-		metaDir = rollbackMetaDir
+		targets.metaDir = rollbackMetaDir
 		defer func() {
 			// Remove only this sandbox's copy; the sealed snapshot stays.
 			if relErr := storage.ReleaseRollbackSnapshotMetadata(ctx, backend, req.GetSandboxID()); relErr != nil {
@@ -208,7 +207,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 	}
 	rsp.OldRootfsVol = currentRootfs.Name
 
-	refs, err := storage.ResolveRollbackRefsFor(prepareCtx, backend, rootfsVol, memoryVol, memoryKind)
+	refs, err := storage.ResolveRollbackRefsFor(prepareCtx, backend, targets.rootfsVol, targets.restoreMemoryVol, targets.restoreMemoryKind)
 	if err != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
 		rsp.Ret.RetMsg = fmt.Sprintf("failed to resolve snapshot objects: %v", err)
@@ -232,7 +231,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 		}
 	}()
 
-	restoreConfig, err := s.buildRollbackRestoreConfig(prepareCtx, req.GetSandboxID(), metaDir, currentRootfs, newRootfs, refs.Memory)
+	restoreConfig, err := s.buildRollbackRestoreConfig(prepareCtx, req.GetSandboxID(), targets.metaDir, currentRootfs, newRootfs, refs.Memory)
 	if err != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
 		rsp.Ret.RetMsg = fmt.Sprintf("failed to build restore config: %v", err)
@@ -315,7 +314,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 	rsp.RootfsKind = newRootfs.Kind
 	rsp.RootfsDev = newRootfs.DevPath
 	rsp.NewGen = newRootfs.Gen
-	rsp.MemoryVol = refs.Memory.Name
+	rsp.MemoryVol = targets.canonicalMemoryVol
 	if err := activateAndPersistRollbackGuestMetricsEpoch(
 		finalizeCtx,
 		s.cubeboxMgr.cubeboxManger,
@@ -391,7 +390,15 @@ func validateRollbackSandboxRequest(req *cubebox.RollbackSandboxRequest) error {
 // request they win (backward compatible); when they are empty cubelet looks
 // up its local snapshot catalog keyed by snapshot_id. Mixed input is rejected
 // because the partial state is almost always a master-side bug.
-func resolveRollbackTargets(ctx context.Context, backend string, req *cubebox.RollbackSandboxRequest) (string, string, string, string, error) {
+type rollbackTargets struct {
+	rootfsVol          string
+	canonicalMemoryVol string
+	restoreMemoryVol   string
+	restoreMemoryKind  string
+	metaDir            string
+}
+
+func resolveRollbackTargets(ctx context.Context, backend string, req *cubebox.RollbackSandboxRequest, node int32, lookup storage.MemoryReplicaLookup) (rollbackTargets, error) {
 	rootfsVol := strings.TrimSpace(req.GetRootfsVol())
 	memoryVol := strings.TrimSpace(req.GetMemoryVol())
 	metaDir := strings.TrimSpace(req.GetMetaDir())
@@ -401,16 +408,23 @@ func resolveRollbackTargets(ctx context.Context, backend string, req *cubebox.Ro
 		// ResolveSnapshotForRollback fall back to its historical default
 		// (kind=volume), keeping master-driven rollbacks bit-for-bit
 		// compatible with their pre-incremental behavior.
-		return rootfsVol, memoryVol, "", metaDir, nil
+		return rollbackTargets{rootfsVol: rootfsVol, canonicalMemoryVol: memoryVol, restoreMemoryVol: memoryVol, metaDir: metaDir}, nil
 	}
 	if rootfsVol != "" || memoryVol != "" || metaDir != "" {
-		return "", "", "", "", fmt.Errorf("rollback: rootfs_vol/memory_vol/meta_dir must be all-set or all-empty; got rootfs_vol=%q memory_vol=%q meta_dir=%q", rootfsVol, memoryVol, metaDir)
+		return rollbackTargets{}, fmt.Errorf("rollback: rootfs_vol/memory_vol/meta_dir must be all-set or all-empty; got rootfs_vol=%q memory_vol=%q meta_dir=%q", rootfsVol, memoryVol, metaDir)
 	}
 	entry, err := storage.GetLocalSnapshotFor(ctx, backend, req.GetSnapshotID())
 	if err != nil {
-		return "", "", "", "", fmt.Errorf("rollback: local snapshot catalog lookup for %s failed: %w", req.GetSnapshotID(), err)
+		return rollbackTargets{}, fmt.Errorf("rollback: local snapshot catalog lookup for %s failed: %w", req.GetSnapshotID(), err)
 	}
-	return entry.RootfsVol, entry.MemoryVol, entry.MemoryKind, entry.MetaDir, nil
+	restoreVol, restoreKind := lookup.RestoreMemory(ctx, entry, node)
+	return rollbackTargets{
+		rootfsVol:          entry.RootfsVol,
+		canonicalMemoryVol: entry.MemoryVol,
+		restoreMemoryVol:   restoreVol,
+		restoreMemoryKind:  restoreKind,
+		metaDir:            entry.MetaDir,
+	}, nil
 }
 
 // bumpRollbackNetworkGeneration bumps the sandbox's network generation so the
